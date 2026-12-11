@@ -79,6 +79,63 @@ def _parse_bundle(raw: str) -> dict:
     return {"cookie": raw, "headers": {}}
 
 
+class CrmTokenUnavailable(RuntimeError):
+    """Không có token CRM dùng được (cả nguồn VPS lẫn crm_tokens id=1).
+
+    Không phải lỗi code: lượt chạy nên dừng êm (exit 0) và giữ sheet cũ.
+    Cảnh báo cho người do crm-keeper trên VPS gửi qua Telegram.
+    """
+
+
+VPS_TOKEN_TABLE = "crm_session_tokens"
+
+
+def _parse_ts(value) -> dt.datetime | None:
+    if not value:
+        return None
+    try:
+        ts = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=dt.timezone.utc)
+
+
+def _load_bundle(sb, enc: str) -> tuple[dict, str, str]:
+    """Trả (bundle, nguồn, updated_at).
+
+    1) Token phiên CRM chạy 24/7 trên VPS (crm-keeper) nếu còn tươi. Keeper chỉ
+       cập nhật updated_at sau khi gọi CRM thành công, nên "tươi" = token sống.
+    2) Fallback: crm_tokens id=1 (extension trình duyệt, qua backend GMV).
+    """
+    max_age = int(os.getenv("CRM_VPS_MAX_AGE_MIN") or "90")
+    try:
+        res = (sb.table(VPS_TOKEN_TABLE).select("cookie_value,updated_at")
+               .eq("key", os.getenv("CRM_VPS_TOKEN_KEY") or "vps").limit(1).execute())
+        row = (res.data or [None])[0]
+        if row:
+            ts = _parse_ts(row.get("updated_at"))
+            age = (dt.datetime.now(dt.timezone.utc) - ts) if ts else None
+            if age is not None and age <= dt.timedelta(minutes=max_age):
+                bundle = _parse_bundle(_decrypt(row.get("cookie_value", ""), enc))
+                if bundle["cookie"]:
+                    return bundle, "vps", str(row.get("updated_at"))
+            print(f"[auth] token VPS cũ hoặc trống (updated_at={row.get('updated_at')}) "
+                  "— dùng crm_tokens id=1")
+    except Exception as exc:  # bảng chưa tạo / lỗi mạng -> không chặn fallback
+        print(f"[auth] không đọc được {VPS_TOKEN_TABLE}: {exc.__class__.__name__} "
+              "— dùng crm_tokens id=1")
+
+    res = sb.table("crm_tokens").select("cookie_value,updated_at").eq("id", 1).limit(1).execute()
+    if not res.data:
+        raise CrmTokenUnavailable("Không có token CRM (crm_tokens id=1 không có dòng, "
+                                  "token VPS không dùng được)")
+    bundle = _parse_bundle(_decrypt(res.data[0].get("cookie_value", ""), enc))
+    if not bundle["cookie"]:
+        raise CrmTokenUnavailable("Token CRM trống (crm_tokens id=1 không có cookie, "
+                                  "token VPS không dùng được)")
+    return bundle, "crm_tokens", str(res.data[0].get("updated_at"))
+
+
 def get_auth_headers() -> dict:
     cookie_env = os.getenv("CRM_COOKIE", "").strip()
     if cookie_env:
@@ -91,15 +148,8 @@ def get_auth_headers() -> dict:
         enc = os.getenv("CRM_ENCRYPT_KEY", "").strip()
         if not (url and key):
             sys.exit("[ERR] Thiếu SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY")
-        sb = create_client(url, key)
-        res = sb.table("crm_tokens").select("cookie_value,updated_at").eq("id", 1).limit(1).execute()
-        if not res.data:
-            sys.exit("[ERR] Không có token CRM trong crm_tokens (id=1)")
-        raw = _decrypt(res.data[0].get("cookie_value", ""), enc)
-        bundle = _parse_bundle(raw)
-        if not bundle["cookie"]:
-            sys.exit("[ERR] Giải mã token CRM thất bại — kiểm tra CRM_ENCRYPT_KEY")
-        print(f"[auth] token CRM cập nhật lúc {res.data[0].get('updated_at')}")
+        bundle, source, updated_at = _load_bundle(create_client(url, key), enc)
+        print(f"[auth] token CRM nguồn {source}, cập nhật lúc {updated_at}")
 
     cookie = bundle["cookie"]
     headers = {
@@ -390,12 +440,23 @@ def main():
     if not sheet_id:
         sys.exit("[ERR] Chưa có GOOGLE_SHEET_ID (env hoặc config.json)")
 
-    headers = get_auth_headers()
+    try:
+        headers = get_auth_headers()
+    except CrmTokenUnavailable as exc:
+        print(f"[skip] {exc} — bỏ qua lượt này, giữ nguyên sheet.")
+        return
     all_rows, all_clusters = [], []
     with httpx.Client() as client:
-        for w in cfg["watchlist"]:
+        for i, w in enumerate(cfg["watchlist"]):
             uid = int(w["uid"])
-            items = fetch_lessons(client, headers, uid, cfg)
+            try:
+                items = fetch_lessons(client, headers, uid, cfg)
+            except RuntimeError as exc:
+                if i == 0:  # token chết ngay lần gọi đầu -> không phải lỗi code
+                    print(f"[skip] Token CRM không dùng được ({exc}) — bỏ qua lượt này, "
+                          "giữ nguyên sheet.")
+                    return
+                raise
             rows = normalize(items)
             clusters = detect_clusters(rows, cfg.get("gap_minutes", 60), cfg.get("min_cluster", 2))
             print(f"[{w.get('ten', uid)}] {len(rows)} buổi, "

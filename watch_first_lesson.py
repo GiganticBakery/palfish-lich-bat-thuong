@@ -46,6 +46,7 @@ from watch_schedule import (
     APPOINT_URL,
     ACTION_STATUS,
     get_auth_headers,
+    CrmTokenUnavailable,
     fetch_lessons,
     build_sheets_service,
 )
@@ -990,5 +991,20 @@ def main():
     print("[done] Ghi sheet xong.")
 
 
+def _skip_no_token(reason: str) -> None:
+    """Token CRM trống ở mọi nguồn: ghi SKIP vào _health rồi dừng êm (exit 0)."""
+    print(f"[skip] {reason} — bỏ qua lượt này, giữ nguyên sheet.", flush=True)
+    sheet_id = os.getenv("GOOGLE_SHEET_ID_FIRST", "").strip()
+    if not sheet_id:
+        return
+    try:
+        write_health(build_sheets_service(), sheet_id, "SKIP (token trống)", reason)
+    except SystemExit:
+        pass
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except CrmTokenUnavailable as exc:
+        _skip_no_token(str(exc))
